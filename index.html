@@ -118,6 +118,22 @@
   .ar-drop-lbl { font-weight:600; font-size:13px; word-break:break-all; }
   #arStats.stat-grid { grid-template-columns:repeat(auto-fit, minmax(160px, 1fr)) !important; }
   .mom-table.ar-table { width:100%; }
+  .lt-stats.stat-grid { grid-template-columns:repeat(auto-fit, minmax(170px, 1fr)) !important; }
+  #tab-lots > section { grid-column:1 / -1; }
+  .mom-table.lt-table { width:100%; }
+  .lt-table td.lt-l, .lt-table th.lt-l { text-align:left; }
+  .lt-table .mom-name { max-width:330px; }
+  .lt-table tr.lt-lot .lt-dim { font-weight:400; font-size:11px; }
+  .lt-table td.lt-wrap { white-space:normal; min-width:240px; max-width:440px; text-align:left; overflow:visible; }
+  .lt-tag { display:inline-block; padding:1px 7px; border-radius:100px; font-size:10.5px; font-weight:600; margin:1px 3px 1px 0; background:#EEE; color:#444; white-space:nowrap; }
+  .lt-tag.bad { background:#F4CCCC; color:#8B1A1A; } .lt-tag.warn { background:#FCE8B2; color:#7A5200; }
+  .lt-tag.good { background:#D9EAD3; color:#1E5631; } .lt-tag.info { background:#F1E6F8; color:#4A1366; }
+  .lt-table tr.lt-lot { cursor:pointer; } .lt-table tr.lt-lot td { font-weight:600; }
+  .lt-table tr.lt-lot:hover td { background:#F7F2FB; }
+  .lt-table tr.lt-line td { font-size:11px; background:#FCFAFE; }
+  .lt-table tr.lt-line td.mom-name { padding-left:22px; }
+  .lt-dim { color:var(--ink-dim); }
+
   .ar-log { margin-top:12px; max-height:260px; overflow:auto; font-family:'JetBrains Mono', monospace; font-size:11px; background:var(--surface-2); border-radius:8px; padding:10px; }
   #tab-adsreport.active { display:block !important; }
   body.desktop #tab-adsreport.active > section { margin-bottom:18px; }
@@ -1209,6 +1225,26 @@
     </section>
   </div>
 
+  <div id="tab-lots" class="tab-panel">
+    <section>
+      <div class="section-title">Lịch sử lô · chấm lead time &amp; logic đặt hàng</div>
+      <div id="ltMeta" class="lot-meta" style="margin-bottom:10px;"></div>
+      <div class="stat-grid lt-stats" id="ltStats"></div>
+    </section>
+    <section>
+      <div class="adsd-controls" style="margin-bottom:10px;">
+        <button class="inv-chip active" data-ltview="lots">Theo lô</button>
+        <button class="inv-chip" data-ltview="sku">Theo sản phẩm</button>
+        <button class="inv-chip" data-ltview="new">Listing mới · lô đầu</button>
+        <button class="inv-chip" data-ltview="open">Đơn chưa xuất</button>
+        <input type="text" id="ltSearch" placeholder="Tìm TP / tên / lô" style="margin-bottom:0; width:170px;">
+        <label class="lot-meta" id="ltOnlyIssueWrap"><input type="checkbox" id="ltOnlyIssue"> Chỉ dòng có vấn đề</label>
+      </div>
+      <div id="ltNote" class="lot-meta" style="margin-bottom:8px;"></div>
+      <div class="fc-wrap" style="max-height:72vh;"><table class="mom-table lt-table" id="ltTable"></table></div>
+    </section>
+  </div>
+
   <div id="tab-invperf" class="tab-panel">
     <section>
       <div class="section-title">📊 Inventory Performance</div>
@@ -1337,7 +1373,7 @@
     { key: 'price', tabs: [['price', 'Profit']] },
     { key: 'ads', tabs: [['ads', 'Ads'], ['adsreport', 'Report tháng']] },
     { key: 'stock', tabs: [['shipment', 'Shipment'], ['invperf', 'Inventory']] },
-    { key: 'plan', tabs: [['restock', 'Đặt hàng'], ['forecast', 'Forecast 12T']] },
+    { key: 'plan', tabs: [['restock', 'Đặt hàng'], ['forecast', 'Forecast 12T'], ['lots', 'Lịch sử lô']] },
   ];
   const lastTabOfGroup = {};
   function groupOfTab(name) { return TAB_GROUPS.find(g => g.tabs.some(x => x[0] === name)) || TAB_GROUPS[0]; }
@@ -1353,6 +1389,7 @@
     document.querySelectorAll('.tab-panel').forEach(p => p.classList.toggle('active', p.id === 'tab-' + name));
     if (name === 'overview') renderOverview();
     if (name === 'forecast') renderForecast();
+    if (name === 'lots') renderLots();
     setTimeout(resizeCharts, 40);
   }
 
@@ -5177,6 +5214,447 @@
 
   const fcLabel = (year, month) => `T${month}/${String(year).slice(2)}`;
 
+  // ======================= LICH SU LO =======================
+  // Cham lead time + logic dat hang tu lich su shipment (shipment_lots) va
+  // bang Dat hang trong tab INBOUND (order_log). Ghep lo <-> don theo TUNG TP,
+  // don dat truoc tru truoc (FIFO). Lead time chuan chi lay lo FULL CONT.
+  const LT_TARGET_DAYS = 150;        // lead time dat -> active dang gia dinh (5 thang)
+  const LT_FULL_CONT = ['TDT071'];   // lo full cont truoc moc ben duoi
+  const LT_FULL_CONT_FROM = 101;     // tu TDT101 tro di deu di full cont
+  const LT_CG_FROM = 63;             // bat dau di CastleGate tu TDT063
+  const LT_MIN_PROD_DAYS = 30;       // don phai dat truoc ngay xuat >= 30 ngay moi ghep duoc
+  const LT_MATCH_LAG = 90;           // chi ghep lo xuat sau ngay don dau tien trong bang >= 90 ngay (lo som hon
+                                     // phan lon la don truoc khi co bang -> ghep se 'an nham' don moi)
+  const LT_LATE_TOL = 20, LT_EARLY_TOL = 30, LT_OOS_MIN = 7;
+  const LT = { lots: null, orders: null, err: '', loading: false, view: 'lots', q: '', onlyIssue: false, open: new Set(), model: null };
+
+  function _ltNum(inv) { const m = String(inv || '').match(/TDT0*(\d+)/i); return m ? Number(m[1]) : null; }
+  function _ltIsFull(inv) {
+    const s = String(inv || '').toUpperCase(), n = _ltNum(s);
+    if (/WM/.test(s)) return false;   // ghep Walmart
+    return LT_FULL_CONT.some(x => s.startsWith(x)) || (n !== null && n >= LT_FULL_CONT_FROM);
+  }
+  function _ltDay(iso) {
+    if (!iso) return null;
+    const [y, m, d] = String(iso).slice(0, 10).split('-').map(Number);
+    return y && m && d ? Math.round(Date.UTC(y, m - 1, d) / 864e5) : null;
+  }
+  function _ltIso(day) { return new Date(day * 864e5).toISOString().slice(0, 10); }
+  function _ltFmt(day) { if (day == null) return '–'; const s = _ltIso(Math.round(day)); return `${s.slice(8, 10)}/${s.slice(5, 7)}/${s.slice(2, 4)}`; }
+  function _ltMed(a) { a = a.filter(x => x != null && isFinite(x)).sort((x, y) => x - y); if (!a.length) return null; const m = a.length >> 1; return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2; }
+  function _ltR(x) { return x == null || !isFinite(x) ? null : Math.round(x); }
+  const _ltTag = (t, cls, title) => `<span class="lt-tag ${cls || ''}"${title ? ` title="${adsdEsc(title)}"` : ''}>${t}</span>`;
+
+  async function loadLots() {
+    if (LT.loading) return;
+    LT.loading = true;
+    const [a, b] = await Promise.all([
+      fetchAll('shipment_lots', { order: [['export_date', true], ['invoice', true], ['tp_code', true]] }),
+      fetchAll('order_log', { order: [['order_date', true], ['row_key', true]] }),
+    ]);
+    LT.lots = a.error ? [] : (a.data || []);
+    LT.orders = b.error ? [] : (b.data || []);
+    LT.err = [a.error && ('shipment_lots: ' + (a.error.message || a.error)), b.error && ('order_log: ' + (b.error.message || b.error))].filter(Boolean).join(' · ');
+    LT.loading = false;
+    LT.model = null;
+    renderLots();
+  }
+
+  // Sales theo TP: daily_orders (180 ngay, khong Cancelled/Rejected) cho doan gan,
+  // monthly_sales chia deu theo ngay cho doan cu hon.
+  function _ltSalesIndex() {
+    const daily = new Map(); let dStart = Infinity;
+    (allData.orders || []).forEach(o => {
+      const d = _ltDay(o.po_date_iso);
+      if (d == null) return;
+      dStart = Math.min(dStart, d);
+      if (/cancel|reject/i.test(o.order_status || '')) return;
+      const tp = _normalizePartNumberGlobal(o.item_number);
+      let m = daily.get(tp); if (!m) daily.set(tp, m = new Map());
+      m.set(d, (m.get(d) || 0) + (Number(o.quantity) || 0));
+    });
+    const monthly = new Map();
+    (allData.sales || []).forEach(s => {
+      if (s.quantity === null || s.quantity === undefined) return;
+      const tp = _normalizePartNumberGlobal(s.sku);
+      let m = monthly.get(tp); if (!m) monthly.set(tp, m = new Map());
+      m.set(s.year_month, (m.get(s.year_month) || 0) + (Number(s.quantity) || 0));
+    });
+    return { daily, monthly, dStart, cache: new Map() };
+  }
+  function _ltUnits(S, tp, d1, d2) {   // units ban trong [d1, d2)
+    if (d1 == null || d2 == null || d2 <= d1) return 0;
+    const ck = tp + '|' + d1 + '|' + d2;
+    if (S.cache.has(ck)) return S.cache.get(ck);
+    let u = 0;
+    const cut = Math.max(d1, Math.min(d2, S.dStart));
+    if (cut > d1) {
+      const mm = S.monthly.get(tp);
+      let d = d1;
+      while (mm && d < cut) {
+        const iso = _ltIso(d), y = +iso.slice(0, 4), mo = +iso.slice(5, 7);
+        const ms = Math.round(Date.UTC(y, mo - 1, 1) / 864e5), me = Math.round(Date.UTC(y, mo, 1) / 864e5);
+        const se = Math.min(cut, me);
+        u += (mm.get(iso.slice(0, 7)) || 0) * (se - d) / (me - ms);
+        d = se;
+      }
+    }
+    if (d2 > cut) { const m = S.daily.get(tp); if (m) for (let d = cut; d < d2; d++) u += m.get(d) || 0; }
+    S.cache.set(ck, u);
+    return u;
+  }
+  function _ltSeas(letter, d1, d2) {
+    if (!letter || d2 <= d1) return 1;
+    const v = [];
+    for (let d = d1; d < d2; d += 15) { const x = getSeasonalityIndex(letter, +_ltIso(d).slice(5, 7)); if (x > 0) v.push(x); }
+    return v.length ? v.reduce((a, b) => a + b, 0) / v.length : 1;
+  }
+  // ngay dau tien ma ban luy ke tu d0 >= target (buoc 2 ngay); null neu chua toi
+  function _ltReachDay(S, tp, d0, dEnd, target) {
+    for (let d = d0 + 2; d <= dEnd; d += 2) if (_ltUnits(S, tp, d0, d) >= target) return d;
+    return null;
+  }
+
+  function _ltBuild() {
+    const today = Math.floor(Date.now() / 864e5);
+    const S = _ltSalesIndex();
+    const prod = new Map();
+    (allData.products || []).forEach(p => prod.set(_normalizePartNumberGlobal(p.sku), p));
+
+    const lines = (LT.lots || []).map(r => {
+      const tp = _normalizePartNumberGlobal(r.tp_code || r.part_number), p = prod.get(tp);
+      return {
+        inv: r.invoice, num: _ltNum(r.invoice), tp, qty: Number(r.qty) || 0,
+        name: (p && p.product_name) || r.product_name || '', group: (p && p.product_group) || '', season: p ? p.seasonality_group : '',
+        ex: _ltDay(r.export_date), ar: _ltDay(r.arrival_date), ac: _ltDay(r.active_date), wh: r.warehouse || '', note: r.note || '',
+      };
+    }).filter(l => l.tp && l.qty > 0);
+    lines.forEach(l => {
+      l.full = _ltIsFull(l.inv); l.cg = l.num != null && l.num >= LT_CG_FROM;
+      l.arrived = l.ar != null && l.ar <= today; l.done = l.ac != null && l.ac <= today;
+      l.tags = []; l.why = [];
+    });
+
+    // ---- FIFO: don dat truoc tru truoc, theo tung TP ----
+    const ordBy = new Map(); let oMin = null, oMax = null;
+    (LT.orders || []).forEach(o => {
+      const tp = _normalizePartNumberGlobal(o.tp_code), d = _ltDay(o.order_date), q = Number(o.qty) || 0;
+      if (!tp || d == null || q <= 0) return;
+      oMin = oMin == null ? d : Math.min(oMin, d); oMax = oMax == null ? d : Math.max(oMax, d);
+      if (!ordBy.has(tp)) ordBy.set(tp, []);
+      ordBy.get(tp).push({ tp, d, qty: q, left: q, name: o.product_name || '' });
+    });
+    ordBy.forEach(a => a.sort((x, y) => x.d - y.d));
+    lines.filter(l => l.ex != null && oMin != null && l.ex >= oMin + LT_MATCH_LAG).sort((a, b) => a.ex - b.ex || String(a.inv).localeCompare(b.inv)).forEach(l => {
+      let need = l.qty; const parts = [];
+      (ordBy.get(l.tp) || []).forEach(o => {
+        if (need <= 0 || o.left <= 0 || o.d > l.ex - LT_MIN_PROD_DAYS) return;
+        const t = Math.min(need, o.left); o.left -= t; need -= t; parts.push({ d: o.d, q: t });
+      });
+      l.parts = parts; l.matched = l.qty - need;
+      l.od = l.matched > 0 ? parts.reduce((s, p) => s + p.d * p.q, 0) / l.matched : null;
+    });
+    lines.forEach(l => {
+      l.matched = l.matched || 0;
+      l.sOE = l.od != null && l.ex != null ? l.ex - l.od : null;
+      l.sEA = l.ex != null && l.ar != null ? l.ar - l.ex : null;
+      l.sAA = l.ar != null && l.ac != null ? l.ac - l.ar : null;
+      l.total = l.od != null && l.ac != null ? l.ac - l.od : null;
+    });
+
+    // ---- Lo ----
+    const lotMap = new Map();
+    lines.forEach(l => {
+      let L = lotMap.get(l.inv);
+      if (!L) lotMap.set(l.inv, L = { inv: l.inv, num: l.num, full: l.full, cg: l.cg, wh: l.wh, ex: null, ar: null, ac: null, lines: [], qty: 0, matched: 0, odW: 0 });
+      L.lines.push(l); L.qty += l.qty; L.matched += l.matched;
+      if (l.od != null) L.odW += l.od * l.matched;
+      ['ex', 'ar', 'ac'].forEach(k => { if (l[k] != null && (L[k] == null || l[k] < L[k])) L[k] = l[k]; });
+    });
+    const lots = [...lotMap.values()];
+    lots.forEach(L => {
+      L.od = L.matched > 0 ? L.odW / L.matched : null;
+      L.sOE = L.od != null && L.ex != null ? L.ex - L.od : null;
+      L.sEA = L.ex != null && L.ar != null ? L.ar - L.ex : null;
+      L.sAA = L.ar != null && L.ac != null ? L.ac - L.ar : null;
+      L.total = L.od != null && L.ac != null ? L.ac - L.od : null;
+      L.done = L.ac != null && L.ac <= today; L.arrived = L.ar != null && L.ar <= today;
+    });
+
+    // ---- Chuan lead time: CHI lo full cont ----
+    const fullLots = lots.filter(L => L.full);
+    const nT = fullLots.filter(L => L.arrived && L.sEA != null), nC = fullLots.filter(L => L.done && L.sAA != null);
+    const fullLines = lines.filter(l => l.full && l.sOE != null && l.matched >= 0.5 * l.qty);
+    const norm = { transit: _ltMed(nT.map(L => L.sEA)), cg: _ltMed(nC.map(L => L.sAA)), oe: _ltMed(fullLines.map(l => l.sOE)), nT: nT.length, nC: nC.length, nOE: fullLines.length };
+    norm.transitUse = norm.transit != null ? norm.transit : 40;
+    norm.cgUse = norm.cg != null ? norm.cg : 30;
+    norm.oeUse = Math.round(norm.oe != null ? norm.oe : Math.max(30, LT_TARGET_DAYS - norm.transitUse - norm.cgUse));
+    lines.forEach(l => {   // ngay active du kien cho lo chua active
+      l.acEst = l.ac != null ? l.ac : (l.ar != null ? l.ar + norm.cgUse : (l.ex != null ? l.ex + norm.transitUse + norm.cgUse : null));
+    });
+
+    const segLate = (x) => {   // doan nao dai hon chuan nhieu nhat
+      const c = [['xưởng/gom cont', x.sOE != null ? x.sOE - norm.oeUse : null], ['đi biển', x.sEA != null ? x.sEA - norm.transitUse : null], ['chờ CG', x.sAA != null ? x.sAA - norm.cgUse : null]]
+        .filter(v => v[1] != null).sort((a, b) => b[1] - a[1]);
+      return c.length && c[0][1] > 5 ? `${c[0][0]} +${Math.round(c[0][1])}d` : '';
+    };
+
+    // ---- Danh gia tung dong lo x TP ----
+    lines.forEach(l => {
+      if (l.total != null) {
+        const dv = l.total - LT_TARGET_DAYS;
+        l.ltDev = dv;
+        if (dv > LT_LATE_TOL) { l.late = true; l.tags.push(_ltTag(`Trễ +${Math.round(dv)}d`, 'bad', segLate(l) ? 'Dài nhất: ' + segLate(l) : '')); }
+        else if (dv < -LT_EARLY_TOL) { l.early = true; l.tags.push(_ltTag(`Về sớm ${Math.round(dv)}d`, 'warn')); }
+      }
+      if (l.ex != null && oMin != null && l.ex >= oMin + LT_MATCH_LAG && l.matched < 0.5 * l.qty) {
+        const moved = /chuyển\s+(wf|ca|market|từ|\d+\s*inner)|chuyển market|amz|ké đơn|nhận\s+\d+\s+từ/i.test(l.note);
+        l.tags.push(_ltTag(moved ? 'Hàng chuyển / ké đơn khác' : 'Không khớp đơn WAY', 'info', l.note || 'Không tìm thấy đơn WAY đặt trước ngày xuất ≥ 30 ngày'));
+      }
+      if (!l.done) { l.tags.unshift(_ltTag(l.arrived ? 'Đã cập, chờ active' : 'Đang về', 'info')); return; }
+      // forecast luc dat (tinh lai): ban 90 ngay truoc ngay dat x mua vu
+      const baseEnd = l.od != null ? Math.round(l.od) : (l.ex != null ? l.ex - norm.oeUse : null);
+      const winEnd = Math.min(l.ac + 90, today), days = winEnd - l.ac;
+      l.u30 = _ltUnits(S, l.tp, l.ac, Math.min(l.ac + 30, today)); l.u30p = l.ac + 30 > today;
+      l.u60 = _ltUnits(S, l.tp, l.ac, Math.min(l.ac + 60, today)); l.u60p = l.ac + 60 > today;
+      l.u90 = _ltUnits(S, l.tp, l.ac, Math.min(l.ac + 90, today)); l.u90p = l.ac + 90 > today;
+      if (baseEnd != null && days >= 14) {
+        const base = _ltUnits(S, l.tp, baseEnd - 90, baseEnd);
+        if (base >= 5) {
+          const adj = _ltSeas(l.season, l.ac, l.ac + 90) / _ltSeas(l.season, baseEnd - 90, baseEnd);
+          l.expRate = base / 90 * adj;
+          l.actRate = _ltUnits(S, l.tp, l.ac, winEnd) / days;
+          l.expUnits = l.expRate * days; l.actUnits = l.actRate * days;
+          l.ratio = l.expRate > 0 ? l.actRate / l.expRate : null;
+          l.baseEst = l.od == null;
+          if (l.ratio != null && l.ratio >= 1.3 && l.actUnits >= 8) { l.fcLow = true; l.tags.push(_ltTag(`Bán > dự kiến ×${l.ratio.toFixed(1)}`, 'bad', l.baseEst ? 'Không có ngày đặt, mốc dự kiến ước theo ngày xuất' : '')); }
+          else if (l.ratio != null && l.ratio <= 0.7) { l.fcHigh = true; l.tags.push(_ltTag(`Bán < dự kiến ×${l.ratio.toFixed(1)}`, 'warn')); }
+        } else l.noBase = true;
+      }
+    });
+
+    // ---- Mo phong ton theo TP: phat hien ho hang / ve khi ton cu con nhieu ----
+    const byTp = new Map();
+    lines.forEach(l => { if (!byTp.has(l.tp)) byTp.set(l.tp, []); byTp.get(l.tp).push(l); });
+    byTp.forEach((arr, tp) => {
+      arr.sort((a, b) => (a.acEst ?? 1e9) - (b.acEst ?? 1e9));
+      const done = arr.filter(l => l.done);
+      let carry = 0;
+      done.forEach((l, i) => {
+        const next = arr.find(x => x !== l && x.acEst != null && x.acEst > l.ac) || null;
+        l.next = next;
+        l.carryIn = carry;
+        if (carry > 0) {
+          const rate = _ltUnits(S, tp, l.ac, Math.min(l.ac + 60, today)) / Math.max(1, Math.min(60, today - l.ac));
+          l.carryCover = rate > 0 ? carry / rate : null;
+          if (l.carryCover != null && l.carryCover > 90 && carry >= 0.3 * l.qty) { l.overlap = true; l.tags.push(_ltTag(`Về khi tồn cũ còn ${l.carryCover > 365 ? '> 1 năm' : '~' + Math.round(l.carryCover) + 'd'}`, 'warn', `Tồn mô phỏng lúc lô về: ${Math.round(carry)} cái`)); }
+        }
+        const stock = carry + l.qty;
+        const end = next && next.done ? next.ac : today;
+        const sold = _ltUnits(S, tp, l.ac, end);
+        carry = Math.max(0, stock - sold);
+        l.simStock = stock;
+        if (sold >= 0.9 * stock) {
+          const z = _ltReachDay(S, tp, l.ac, end, 0.9 * stock);
+          if (z != null) {
+            l.soldOutDay = z;
+            const gap = (next ? Math.min(next.acEst, today) : today) - z;
+            if (gap >= LT_OOS_MIN) {
+              l.oos = gap; l.oosOpen = !next || next.acEst > today;
+              const why = [];
+              if (next && next.late) why.push(`lô sau ${next.inv} trễ +${Math.round(next.ltDev)}d${segLate(next) ? ' (' + segLate(next) + ')' : ''}`);
+              if (l.fcLow) why.push(`bán nhanh hơn dự kiến ×${l.ratio.toFixed(1)}`);
+              if (!next) why.push('chưa có lô kế tiếp');
+              if (!why.length) why.push('số đặt không đủ phủ tới lô sau');
+              l.why = why;
+              l.tags.push(_ltTag(`Hở hàng ~${gap}d${l.oosOpen ? ' (đang hết)' : ''}`, 'bad', 'Vì sao: ' + why.join('; ') + '. Ước tính từ tồn mô phỏng = tổng lô − đã bán.'));
+            }
+          }
+        }
+      });
+      arr.forEach(l => { if (l.done && !l.tags.some(t => /lt-tag (bad|warn)/.test(t))) l.tags.push(_ltTag('OK', 'good')); });
+      arr.simNow = carry;
+    });
+
+    // ---- San pham ----
+    const skus = [];
+    byTp.forEach((arr, tp) => {
+      const f = arr[0], chk = arr.filter(l => l.ratio != null);
+      const eu = chk.reduce((s, l) => s + l.expUnits, 0), au = chk.reduce((s, l) => s + l.actUnits, 0);
+      const r = {
+        tp, name: f.name, group: f.group, lines: arr, nLots: arr.length, qty: arr.reduce((s, l) => s + l.qty, 0),
+        rate90: _ltUnits(S, tp, today - 90, today) / 90, wRatio: eu > 0 ? au / eu : null, nChk: chk.length,
+        nLow: arr.filter(l => l.fcLow).length, nHigh: arr.filter(l => l.fcHigh).length, nOos: arr.filter(l => l.oos).length,
+        oosDays: arr.reduce((s, l) => s + (l.oos || 0), 0), nLate: arr.filter(l => l.late).length, nOver: arr.filter(l => l.overlap).length,
+        simNow: arr.simNow, apiNow: liveStockByKey.size ? stockOf(tp) : null,
+      };
+      const c = [];
+      if (r.nLow >= 2 || (r.nChk >= 2 && r.wRatio >= 1.3)) c.push(_ltTag('Underestimate hệ thống', 'bad'));
+      if (r.nOos >= 2) c.push(_ltTag(`Hở hàng ${r.nOos} lần`, 'bad'));
+      else if (r.nOos === 1) c.push(_ltTag(`Hở hàng 1 lần ~${r.oosDays}d`, 'warn'));
+      if (r.nLate >= 2) c.push(_ltTag('Lead time hay trễ', 'warn'));
+      if (r.nHigh >= 2 || (r.nChk >= 2 && r.wRatio <= 0.7) || r.nOver >= 2) c.push(_ltTag('Hay đặt dư', 'warn'));
+      if (!c.length) c.push(r.nChk >= 2 ? _ltTag('Ổn', 'good') : _ltTag('Chưa đủ lô để kết luận', ''));
+      r.concl = c; r.sev = r.nOos * 3 + r.nLow * 2 + r.nLate + r.nHigh + r.nOver;
+      skus.push(r);
+    });
+
+    // ---- Listing moi: lo dau tien, truoc do gan nhu khong co sales ----
+    const news = [];
+    byTp.forEach((arr, tp) => {
+      const first = arr.filter(l => l.done).sort((a, b) => a.ac - b.ac)[0];
+      if (!first) return;
+      if (_ltUnits(S, tp, first.ac - 365, first.ac) >= 5) return;
+      const end = Math.min(first.ac + 90, today), days = end - first.ac;
+      if (days < 7) return;
+      const rate = _ltUnits(S, tp, first.ac, end) / days;
+      const peers = [...byTp.keys()].filter(k => k !== tp && byTp.get(k)[0].group && byTp.get(k)[0].group === first.group)
+        .map(k => _ltUnits(S, k, first.ac, end) / days).filter(x => x > 0);
+      const peer = peers.length ? peers.reduce((a, b) => a + b, 0) / peers.length : null;
+      const soldDay = _ltReachDay(S, tp, first.ac, end, first.qty);
+      let cm;
+      if (soldDay != null) cm = _ltTag(`Hết lô đầu trong ~${soldDay - first.ac}d`, 'bad', 'Lô sau nên đặt sớm / nhiều hơn');
+      else if (peer == null) cm = _ltTag('Chưa có SKU cùng nhóm để so', '');
+      else if (rate >= peer) cm = _ltTag('Tốt (≥ TB nhóm)', 'good');
+      else if (rate < 0.5 * peer) cm = _ltTag('Chậm (< 50% TB nhóm)', 'warn');
+      else cm = _ltTag('Trung bình', '');
+      news.push({ tp, name: first.name, group: first.group, l: first, rate, peer, nPeer: peers.length, sell90: first.u90 / first.qty, cm, partial: first.ac + 90 > today });
+    });
+
+    // ---- Don chua xuat (con lai sau FIFO) ----
+    const open = [];
+    ordBy.forEach(a => a.forEach(o => {
+      if (o.left <= 5 || o.left < 0.1 * o.qty) return;   // le do lam tron thung -> coi nhu da xuat du
+      const due = o.d + norm.oeUse, age = today - o.d;
+      open.push({ ...o, age, due, over: today - due, shipped: o.qty - o.left });
+    }));
+    open.sort((a, b) => b.over - a.over);
+
+    // ---- KPI ----
+    const evalLines = lines.filter(l => l.done);
+    const chk = lines.filter(l => l.ratio != null);
+    const eu = chk.reduce((s, l) => s + l.expUnits, 0), au = chk.reduce((s, l) => s + l.actUnits, 0);
+    const afterLog = lines.filter(l => l.ex != null && oMin != null && l.ex >= oMin + LT_MATCH_LAG);
+    const tot = lines.filter(l => l.total != null);
+    lots.sort((a, b) => (b.ex ?? 0) - (a.ex ?? 0));
+    return {
+      today, lines, lots, norm, skus, news, open, oMin, oMax,
+      k: {
+        nLate: tot.filter(l => l.late).length, nTot: tot.length, nOos: evalLines.filter(l => l.oos).length, nEval: evalLines.length,
+        oosDays: evalLines.reduce((s, l) => s + (l.oos || 0), 0), wRatio: eu > 0 ? au / eu : null, nChk: chk.length,
+        unmatchedPct: afterLog.length ? afterLog.reduce((s, l) => s + (l.qty - l.matched), 0) / afterLog.reduce((s, l) => s + l.qty, 0) : null,
+        nOpenOver: open.filter(o => o.over > 0).length, nOpen: open.length,
+      },
+    };
+  }
+
+  function renderLots() {
+    const panel = $('tab-lots');
+    if (!panel) return;
+    if (LT.lots === null) { $('ltTable').innerHTML = '<tr><td class="lt-l">đang tải lịch sử lô…</td></tr>'; loadLots(); return; }
+    if (!LT.model) LT.model = _ltBuild();
+    const M = LT.model, K = M.k, n = M.norm;
+    const d = (x) => x == null ? '–' : Math.round(x) + 'd';
+    $('ltMeta').innerHTML = (LT.err ? `<span class="fc-neg">Lỗi đọc bảng: ${adsdEsc(LT.err)} (đã chạy shipment_lots.sql chưa?)</span><br>` : '') +
+      `${M.lots.length} lô US_WAY · đơn đặt WAY ${M.oMin != null ? `${_ltFmt(M.oMin)} → ${_ltFmt(M.oMax)} (${(LT.orders || []).length} dòng)` : '<b>chưa có</b> (bảng Đặt hàng tab INBOUND)'} · ` +
+      `Lead time chuẩn chỉ tính lô full cont (${LT_FULL_CONT.join(', ')}, TDT${LT_FULL_CONT_FROM}+) · mục tiêu đặt → active ${LT_TARGET_DAYS} ngày (5 tháng).`;
+    const card = (l, v, s, cls) => `<div class="stat-card"><div class="label">${l}</div><div class="value mono ${cls || ''}">${v}</div>${s ? `<div class="lot-meta">${s}</div>` : ''}</div>`;
+    const normTotal = n.oe != null && n.transit != null && n.cg != null ? n.oe + n.transit + n.cg : null;
+    $('ltStats').innerHTML =
+      card('Đặt → xuất (full cont)', d(n.oe), n.nOE ? `trung vị ${n.nOE} dòng đã khớp đơn` : 'chưa khớp được đơn nào') +
+      card('Xuất → cập bến', d(n.transit), `${n.nT} lô full cont đã cập`) +
+      card('Cập → active', d(n.cg), n.nC ? `${n.nC} lô full cont đã active` : 'chưa có lô full cont active') +
+      card('Tổng đặt → active', normTotal != null ? d(normTotal) : '–', normTotal != null ? `${normTotal - LT_TARGET_DAYS >= 0 ? '+' : ''}${Math.round(normTotal - LT_TARGET_DAYS)}d so với 5 tháng` : 'thiếu dữ liệu 1 trong 3 đoạn', normTotal != null && normTotal > LT_TARGET_DAYS + LT_LATE_TOL ? 'fc-neg' : '') +
+      card('Dòng lô trễ > 5T+20d', K.nTot ? `${K.nLate}/${K.nTot}` : '–', 'lô × SKU có ngày đặt + active') +
+      card('Hở hàng giữa 2 lô', `${K.nOos}/${K.nEval}`, K.oosDays ? `~${fmtNum(K.oosDays)} ngày-SKU hết hàng (ước tính)` : 'lô × SKU đã active', K.nOos ? 'fc-neg' : '') +
+      card('Bán thực tế / dự kiến', K.wRatio != null ? '×' + K.wRatio.toFixed(2) : '–', K.nChk ? `${K.nChk} dòng · 90 ngày sau active` : 'chưa đủ dữ liệu') +
+      card('Đơn quá hạn xuất', `${K.nOpenOver}/${K.nOpen}`, `chưa xuất sau đặt + ${Math.round(n.oeUse)}d`, K.nOpenOver ? 'fc-neg' : '');
+    document.querySelectorAll('[data-ltview]').forEach(b => b.classList.toggle('active', b.dataset.ltview === LT.view));
+    $('ltOnlyIssueWrap').style.display = LT.view === 'lots' || LT.view === 'sku' ? '' : 'none';
+    const q = LT.q.trim().toLowerCase();
+    const hit = (...xs) => !q || xs.some(x => String(x || '').toLowerCase().includes(q));
+    const issue = (l) => l.tags.some(t => /lt-tag (bad|warn)/.test(t));
+    const u = (v, p) => v == null ? '' : fmtNum(Math.round(v)) + (p ? '*' : '');
+    let head = '', body = '', note = '';
+
+    if (LT.view === 'lots') {
+      head = ['Lô / SKU', 'Units', 'Ngày đặt (FIFO)', 'Xuất', 'Cập', 'Active', 'Đặt→xuất', 'Xuất→cập', 'Cập→active', 'Đặt→active', 'Bán/ngày DK → TT', 'Bán 30/60/90', 'Chẩn đoán'];
+      M.lots.forEach(L => {
+        let ls = L.lines.filter(l => hit(L.inv, l.tp, l.name, l.group));
+        if (LT.onlyIssue) ls = ls.filter(issue);
+        if (!ls.length) return;
+        const open = LT.open.has(L.inv) || !!q || LT.onlyIssue;
+        const cnt = (f) => L.lines.filter(f).length;
+        const sum = [cnt(l => l.late) && _ltTag(`${cnt(l => l.late)} trễ`, 'bad'), cnt(l => l.oos) && _ltTag(`${cnt(l => l.oos)} hở hàng`, 'bad'), cnt(l => l.fcLow) && _ltTag(`${cnt(l => l.fcLow)} bán > DK`, 'bad'), cnt(l => l.fcHigh || l.overlap) && _ltTag(`${cnt(l => l.fcHigh || l.overlap)} dư/chậm`, 'warn')].filter(Boolean).join('') || (L.done ? _ltTag('OK', 'good') : _ltTag(L.arrived ? 'Chờ active' : 'Đang về', 'info'));
+        const totCls = L.total != null ? (L.total > LT_TARGET_DAYS + LT_LATE_TOL ? 'mom-neg' : (L.total < LT_TARGET_DAYS - LT_EARLY_TOL ? '' : 'mom-pos')) : '';
+        body += `<tr class="lt-lot" data-ltlot="${adsdEsc(L.inv)}"><td class="mom-name lt-l"><span class="mom-caret">${open ? '▾' : '▸'}</span>${adsdEsc(L.inv)} <span class="lt-dim">· ${adsdEsc(L.wh || '?')} · ${L.full ? 'Full cont' : (L.cg ? 'Ghép' : 'Trước CG')} · ${L.lines.length} SKU</span></td>` +
+          `<td>${fmtNum(L.qty)}</td><td>${L.od != null ? _ltFmt(L.od) + ` <span class="lt-dim">${Math.round(L.matched / L.qty * 100)}%</span>` : '–'}</td>` +
+          `<td>${_ltFmt(L.ex)}</td><td>${_ltFmt(L.ar)}${L.ar != null && !L.arrived ? ' <span class="lt-dim">ETA</span>' : ''}</td><td>${_ltFmt(L.ac)}</td>` +
+          `<td>${d(L.sOE)}</td><td>${d(L.sEA)}</td><td>${d(L.sAA)}</td><td class="${totCls}">${d(L.total)}</td><td></td>` +
+          `<td>${L.done ? fmtNum(Math.round(L.lines.reduce((s, l) => s + (l.u90 || 0), 0))) + (L.ac + 90 > M.today ? '*' : '') + ' <span class="lt-dim">(90N)</span>' : ''}</td><td class="lt-wrap">${sum}</td></tr>`;
+        if (!open) return;
+        ls.sort((a, b) => Number(issue(b)) - Number(issue(a)) || b.qty - a.qty).forEach(l => {
+          const tCls = l.total != null ? (l.late ? 'mom-neg' : '') : '';
+          body += `<tr class="lt-line"><td class="mom-name lt-l" title="${adsdEsc(l.name)}${l.note ? ' · ' + adsdEsc(l.note) : ''}"><span class="mono">${l.tp}</span> ${adsdEsc(l.name)}<span class="ent-open" data-panel-sku="WF-${l.tp}" title="Xem chi tiết">↗</span></td>` +
+            `<td>${fmtNum(l.qty)}</td><td>${l.od != null ? _ltFmt(l.od) + (l.matched < l.qty ? ` <span class="lt-dim">${Math.round(l.matched / l.qty * 100)}%</span>` : '') : '–'}</td>` +
+            `<td></td><td></td><td></td><td>${d(l.sOE)}</td><td></td><td></td><td class="${tCls}">${d(l.total)}</td>` +
+            `<td>${l.expRate != null ? `${l.expRate.toFixed(2)} → ${l.actRate.toFixed(2)}` : (l.noBase ? '<span class="lt-dim">chưa có sales trước</span>' : '')}</td>` +
+            `<td>${l.done ? `${u(l.u30, l.u30p)} / ${u(l.u60, l.u60p)} / ${u(l.u90, l.u90p)}` : ''}</td>` +
+            `<td class="lt-wrap">${l.tags.join('')}${l.why.length ? `<div class="lt-dim" style="font-size:10.5px;">vì: ${adsdEsc(l.why.join('; '))}</div>` : ''}</td></tr>`;
+        });
+      });
+      note = `Bấm lô để xổ SKU. Ngày đặt = ghép FIFO theo TP (đơn đặt trước trừ trước, chỉ ghép đơn đặt trước ngày xuất ≥ ${LT_MIN_PROD_DAYS} ngày; chỉ ghép lô xuất từ ${M.oMin != null ? _ltFmt(M.oMin + LT_MATCH_LAG) : '–'} vì lô sớm hơn chủ yếu từ đơn trước khi có bảng), % = phần units khớp được đơn WAY. ` +
+        'Bán/ngày DK = bán 90 ngày trước ngày đặt × mùa vụ (tính lại, chưa phải forecast thật); TT = 90 ngày sau active. * = chưa đủ ngày. Hở hàng = tồn mô phỏng (tổng lô − đã bán) về ~0 trước khi lô sau active.';
+    } else if (LT.view === 'sku') {
+      head = ['SKU', 'Nhóm', 'Số lô', 'Tổng đã đi', 'Bán/ngày 90N', 'Thực tế / DK', 'Hở hàng', 'Trễ LT', 'Tồn mô phỏng', 'Tồn API', 'Kết luận'];
+      let rows = M.skus.filter(r => hit(r.tp, r.name, r.group));
+      if (LT.onlyIssue) rows = rows.filter(r => r.sev > 0);
+      rows.sort((a, b) => b.sev - a.sev || b.qty - a.qty).forEach(r => {
+        const rc = r.wRatio == null ? '' : (r.wRatio >= 1.3 ? 'mom-neg' : (r.wRatio <= 0.7 ? 'mom-pos' : ''));
+        body += `<tr><td class="mom-name lt-l" title="${adsdEsc(r.name)}"><span class="mono">${r.tp}</span> ${adsdEsc(r.name)}<span class="ent-open" data-panel-sku="WF-${r.tp}" title="Xem chi tiết">↗</span></td>` +
+          `<td class="lt-l">${adsdEsc(r.group)}</td><td>${r.nLots}</td><td>${fmtNum(r.qty)}</td><td>${r.rate90.toFixed(2)}</td>` +
+          `<td class="${rc}">${r.wRatio != null ? '×' + r.wRatio.toFixed(2) + ` <span class="lt-dim">(${r.nChk})</span>` : '–'}</td>` +
+          `<td>${r.nOos ? `${r.nOos} · ~${r.oosDays}d` : ''}</td><td>${r.nLate || ''}</td><td>${fmtNum(Math.round(r.simNow))}</td><td>${r.apiNow != null ? fmtNum(r.apiNow) : '–'}</td>` +
+          `<td class="lt-wrap">${r.concl.join('')}</td></tr>`;
+      });
+      note = 'Thực tế / DK = tổng bán 90 ngày sau active ÷ tổng dự kiến lúc đặt (nhiều lô gộp lại, số trong ngoặc = số lô chấm được). ≥ ×1.3 = underestimate, ≤ ×0.7 = đặt dư. ' +
+        'Tồn mô phỏng = tổng đã đi − đã bán (chưa trừ return/hư hỏng, gồm cả hàng dropship); lệch nhiều so với tồn API CG là dấu hiệu sai số liệu lô hoặc hàng nằm ngoài CG.';
+    } else if (LT.view === 'new') {
+      head = ['SKU', 'Nhóm', 'Lô đầu', 'Active', 'Đi', 'Bán 30', 'Bán 60', 'Bán 90', 'Sell-through 90N', 'Bán/ngày vs TB nhóm', 'Nhận xét'];
+      M.news.filter(r => hit(r.tp, r.name, r.group, r.l.inv)).sort((a, b) => b.l.ac - a.l.ac).forEach(r => {
+        const l = r.l;
+        body += `<tr><td class="mom-name lt-l" title="${adsdEsc(r.name)}"><span class="mono">${r.tp}</span> ${adsdEsc(r.name)}<span class="ent-open" data-panel-sku="WF-${r.tp}" title="Xem chi tiết">↗</span></td>` +
+          `<td class="lt-l">${adsdEsc(r.group)}</td><td class="lt-l">${adsdEsc(l.inv)}</td><td>${_ltFmt(l.ac)}</td><td>${fmtNum(l.qty)}</td>` +
+          `<td>${u(l.u30, l.u30p)}</td><td>${u(l.u60, l.u60p)}</td><td>${u(l.u90, l.u90p)}</td>` +
+          `<td>${Math.round(r.sell90 * 100)}%${r.partial ? '*' : ''}</td>` +
+          `<td>${r.rate.toFixed(2)}${r.peer != null ? ` vs ${r.peer.toFixed(2)} <span class="lt-dim">(${r.nPeer})</span>` : ''}</td><td class="lt-wrap">${r.cm}</td></tr>`;
+      });
+      note = 'Listing mới = trước lô đầu gần như không có sales (< 5 cái trong 365 ngày). So với TB các SKU cùng Product Group trong cùng khung 90 ngày sau active. * = chưa đủ 90 ngày.';
+    } else {
+      head = ['SKU', 'Ngày đặt', 'SL đặt', 'Đã xuất', 'Còn lại', 'Tuổi đơn', 'Dự kiến xuất', 'Trạng thái'];
+      M.open.filter(o => hit(o.tp, o.name)).forEach(o => {
+        body += `<tr><td class="mom-name lt-l" title="${adsdEsc(o.name)}"><span class="mono">${o.tp}</span> ${adsdEsc(o.name)}</td><td>${_ltFmt(o.d)}</td><td>${fmtNum(o.qty)}</td><td>${o.shipped ? fmtNum(o.shipped) : ''}</td><td>${fmtNum(o.left)}</td>` +
+          `<td>${o.age}d</td><td>${_ltFmt(o.due)}</td><td class="lt-wrap">${o.over > 0 ? _ltTag(`Quá hạn xuất +${o.over}d`, 'bad') : _ltTag(`Còn ${-o.over}d`, 'good')}</td></tr>`;
+      });
+      note = `Phần đơn WAY chưa được lô nào "ăn" sau khi ghép FIFO. Dự kiến xuất = ngày đặt + ${Math.round(n.oeUse)}d (${n.oe != null ? 'trung vị đặt → xuất của lô full cont' : `5 tháng − đi biển − chờ CG`}). Phần lẻ ≤ 5 cái hoặc < 10% đơn (làm tròn thùng) coi như đã xuất đủ. Đơn đã hủy / đã chuyển market vẫn nằm đây nếu chưa xóa khỏi bảng Đặt hàng.`;
+    }
+    $('ltNote').textContent = note;
+    const leftH = new Set(['Nhóm', 'Lô đầu', 'Chẩn đoán', 'Kết luận', 'Nhận xét', 'Trạng thái']);
+    $('ltTable').innerHTML = `<thead><tr>${head.map((h, i) => `<th class="${i === 0 ? 'mom-name lt-l' : (leftH.has(h) ? 'lt-l' : '')}">${h}</th>`).join('')}</tr></thead><tbody>${body || `<tr><td class="lt-l" colspan="${head.length}">Không có dòng nào</td></tr>`}</tbody>`;
+  }
+
+  document.querySelectorAll('[data-ltview]').forEach(b => b.addEventListener('click', () => { LT.view = b.dataset.ltview; renderLots(); }));
+  $('ltSearch').addEventListener('input', (e) => { LT.q = e.target.value; renderLots(); });
+  $('ltOnlyIssue').addEventListener('change', (e) => { LT.onlyIssue = e.target.checked; renderLots(); });
+  $('ltTable').addEventListener('click', (e) => {
+    if (e.target.closest('[data-panel-sku]')) return;
+    const tr = e.target.closest('tr[data-ltlot]');
+    if (!tr) return;
+    const k = tr.dataset.ltlot;
+    LT.open.has(k) ? LT.open.delete(k) : LT.open.add(k);
+    renderLots();
+  });
+
   function renderForecast() {
     if (!$('fcTable')) return;
     try {
@@ -5463,13 +5941,19 @@
       const json = await res.json().catch(() => ({}));
       if (!res.ok || !json.ok) {
         msg.textContent = 'Lỗi: ' + (json.error || ('HTTP ' + res.status));
+        if (res.status === 401 || res.status === 403) { try { sessionStorage.removeItem('adsPin'); } catch (e) { /* bo qua */ } }
+        if (!opts.silent) window.alert('Lưu snapshot lỗi: ' + (json.error || ('HTTP ' + res.status)) + (res.status === 404 ? ' — chưa có api/forecast-snapshot trên server.' : ''));
       } else {
         try { sessionStorage.setItem('adsPin', pin); } catch (e) { /* bo qua */ }
         msg.textContent = `✓ Đã lưu snapshot ${json.snapshot_month}: ${json.skus} SKU, ${json.saved} dòng.`;
         saved = true;
       }
     } catch (err) {
-      msg.textContent = 'Không gọi được /api/forecast-snapshot: ' + (err.message || err);
+      // "Failed to fetch" = request khong toi duoc server (khong phai sai PIN - sai PIN server tra loi 401)
+      msg.textContent = location.protocol === 'file:'
+        ? 'Đang mở file HTML trực tiếp trên máy nên không gọi được API. Mở dashboard trên www.tidita.app (sau khi deploy) rồi lưu lại.'
+        : 'Không gọi được /api/forecast-snapshot (' + (err.message || err) + '): request không tới được server — kiểm tra file api/forecast-snapshot.js đã có trong repo và đã deploy chưa.';
+      if (!opts.silent) window.alert(msg.textContent);
     } finally {
       delete msg.dataset.busy;
       $('fcSnapshotBtn').disabled = false;
